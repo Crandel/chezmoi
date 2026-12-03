@@ -1,12 +1,17 @@
 package cmd
 
 import (
+	"io"
+	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"chezmoi.io/chezmoi/v2/internal/chezmoi"
+	"chezmoi.io/chezmoi/v2/internal/chezmoilog"
 )
 
 func (c *Config) newInternalTestCmd() *cobra.Command {
@@ -18,6 +23,18 @@ func (c *Config) newInternalTestCmd() *cobra.Command {
 			persistentStateModeNone,
 		),
 	}
+
+	internalTestHTTPProgressCmd := &cobra.Command{
+		Use:   "http-progress url",
+		Args:  cobra.ExactArgs(1),
+		Short: "Test HTTP progress",
+		RunE:  c.runInternalTestHTTPProgressCmd,
+		Annotations: newAnnotations(
+			doesNotRequireValidConfig,
+			persistentStateModeNone,
+		),
+	}
+	internalTestCmd.AddCommand(internalTestHTTPProgressCmd)
 
 	internalTestPromptBoolCmd := &cobra.Command{
 		Use:   "prompt-bool prompt [default]",
@@ -97,6 +114,38 @@ func (c *Config) newInternalTestCmd() *cobra.Command {
 	internalTestCmd.AddCommand(internalTestReadPasswordCmd)
 
 	return internalTestCmd
+}
+
+func (c *Config) runInternalTestHTTPProgressCmd(cmd *cobra.Command, args []string) error {
+	ctx := cmd.Context()
+	urlStr := args[0]
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, http.NoBody)
+	if err != nil {
+		return err
+	}
+	httpClient, err := c.getHTTPClient()
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	resp, err := chezmoilog.LogHTTPRequest(ctx, c.logger, httpClient, req)
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	c.logger.Info("downloaded",
+		slog.String("url", urlStr),
+		slog.Int("size", len(data)),
+		slog.Duration("duration", time.Since(start)),
+	)
+	return nil
 }
 
 func (c *Config) runInternalTestPromptBoolCmd(cmd *cobra.Command, args []string) error {

@@ -50,7 +50,7 @@ import (
 	"chezmoi.io/chezmoi/v2/internal/chezmoierrors"
 	"chezmoi.io/chezmoi/v2/internal/chezmoigit"
 	"chezmoi.io/chezmoi/v2/internal/chezmoilog"
-	"chezmoi.io/chezmoi/v2/internal/chezmoiset"
+	set "chezmoi.io/chezmoi/v2/internal/chezmoiset"
 )
 
 // defaultSentinel is a string value used to indicate that the default value
@@ -201,6 +201,7 @@ type Config struct {
 	dryRun           bool
 	force            bool
 	homeDir          string
+	httpCache        bool
 	keepGoing        bool
 	noPager          bool
 	noTTY            bool
@@ -219,7 +220,6 @@ type Config struct {
 
 	// Command configurations, not settable in the config file.
 	age             ageCmdConfig
-	ageKeygen       ageKeygenCmdConfig
 	apply           applyCmdConfig
 	archive         archiveCmdConfig
 	chattr          chattrCmdConfig
@@ -381,6 +381,7 @@ func newConfig(options ...configOption) (*Config, error) {
 
 		// Global configuration.
 		configFormat:  newChoiceFlag("", readDataFormatValues),
+		httpCache:     true,
 		homeDir:       userHomeDir,
 		templateFuncs: sprig.TxtFuncMap(),
 
@@ -1071,9 +1072,9 @@ CONFIG_DIR:
 			return chezmoi.EmptyAbsPath, err
 		}
 
-		dirEntryNames := chezmoiset.NewWithCapacity[string](len(dirEntries))
+		dirEntryNames := set.Of[string]()
 		for _, dirEntry := range dirEntries {
-			dirEntryNames.Add(dirEntry.Name())
+			dirEntryNames.Insert(dirEntry.Name())
 		}
 
 		var names []string
@@ -1558,9 +1559,9 @@ func (c *Config) findConfigTemplate() (*configTemplate, error) {
 		return nil, err
 	}
 
-	dirEntryNames := chezmoiset.NewWithCapacity[chezmoi.RelPath](len(dirEntries))
+	dirEntryNames := set.Of[chezmoi.RelPath]()
 	for _, dirEntry := range dirEntries {
-		dirEntryNames.Add(chezmoi.NewRelPath(dirEntry.Name()))
+		dirEntryNames.Insert(chezmoi.NewRelPath(dirEntry.Name()))
 	}
 
 	var configTemplates []*configTemplate //nolint:prealloc
@@ -1692,24 +1693,39 @@ func (c *Config) getHTTPClient() (*http.Client, error) {
 		return c.httpClient, nil
 	}
 
-	cacheBasePath, err := c.baseSystem.RawPath(c.CacheDirAbsPath)
-	if err != nil {
-		return nil, err
+	// Build the http.RoundTripper, starting with the default.
+	httpTransport := http.DefaultTransport
+
+	// If there is a TTY and progress is enabled, add a progress meter.
+	if !c.noTTY && c.Progress.Value(c.progressAutoFunc) {
+		httpTransport = newHTTPProgressMeter(httpTransport)
 	}
 
-	c.httpClient = &http.Client{
-		Transport: httpcache.NewTransport(
+	// Add a local disk cache.
+	if c.httpCache {
+		cacheBasePath, err := c.baseSystem.RawPath(c.CacheDirAbsPath)
+		if err != nil {
+			return nil, err
+		}
+		httpTransport = httpcache.NewTransport(
 			httpCacheScheme+"://"+cacheBasePath.String(),
 			httpcache.WithLogger(c.logger),
-			httpcache.WithUpstream(newModifyHTTPRequestRoundTripper(
-				func(req *http.Request) (*http.Request, error) {
-					req = req.Clone(req.Context())
-					req.Header.Add("User-Agent", "chezmoi.io/"+c.version.String())
-					return req, nil
-				},
-				http.DefaultTransport,
-			)),
-		),
+			httpcache.WithUpstream(httpTransport),
+		)
+	}
+
+	// Add a User-Agent header identifying chezmoi.io.
+	httpTransport = newModifyHTTPRequestRoundTripper(
+		func(req *http.Request) (*http.Request, error) {
+			req = req.Clone(req.Context())
+			req.Header.Add("User-Agent", "chezmoi.io/"+c.version.String())
+			return req, nil
+		},
+		httpTransport,
+	)
+
+	c.httpClient = &http.Client{
+		Transport: httpTransport,
 	}
 
 	return c.httpClient, nil
@@ -2006,6 +2022,7 @@ func (c *Config) newRootCmd() (*cobra.Command, error) {
 	persistentFlags.BoolVarP(&c.dryRun, "dry-run", "n", c.dryRun, "Do not make any modifications to the destination directory")
 	persistentFlags.BoolVar(&c.force, "force", c.force, "Make all changes without prompting")
 	persistentFlags.BoolVarP(&c.keepGoing, "keep-going", "k", c.keepGoing, "Keep going as far as possible after an error")
+	persistentFlags.BoolVar(&c.httpCache, "http-cache", c.httpCache, "Use local disk HTTP cache")
 	persistentFlags.BoolVar(&c.noPager, "no-pager", c.noPager, "Do not use the pager")
 	persistentFlags.BoolVar(&c.noTTY, "no-tty", c.noTTY, "Do not attempt to get a TTY for prompts")
 	persistentFlags.VarP(&c.outputAbsPath, "output", "o", "Write output to path instead of stdout")
@@ -2180,7 +2197,6 @@ func (c *Config) newSourceState(
 
 	if err := sourceState.Read(ctx, &chezmoi.ReadOptions{
 		RefreshExternals: c.refreshExternals,
-		ReadHTTPResponse: c.readHTTPResponse,
 	}); err != nil {
 		return nil, err
 	}
