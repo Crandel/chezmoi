@@ -516,6 +516,7 @@ func newConfig(options ...configOption) (*Config, error) {
 		"exec":                        c.execTemplateFunc,
 		"findExecutable":              c.findExecutableTemplateFunc,
 		"findOneExecutable":           c.findOneExecutableTemplateFunc,
+		"formatJsonc":                 c.formatJsoncTemplateFunc,
 		"fromIni":                     c.fromIniTemplateFunc,
 		"fromJson":                    c.fromJsonTemplateFunc,
 		"fromJsonc":                   c.fromJsoncTemplateFunc,
@@ -562,10 +563,12 @@ func newConfig(options ...configOption) (*Config, error) {
 		"onepasswordRead":             c.onepasswordReadTemplateFunc,
 		"output":                      c.outputTemplateFunc,
 		"outputList":                  c.outputListTemplateFunc,
+		"parseJsonc":                  c.parseJsoncTemplateFunc,
 		"pass":                        c.passTemplateFunc,
 		"passFields":                  c.passFieldsTemplateFunc,
 		"passRaw":                     c.passRawTemplateFunc,
 		"passhole":                    c.passholeTemplateFunc,
+		"patchJsonc":                  c.patchJsoncTemplateFunc,
 		"protonPass":                  c.protonPassTemplateFunc,
 		"protonPassAttachment":        c.protonPassAttachmentTemplateFunc,
 		"protonPassJSON":              c.protonPassJSONTemplateFunc,
@@ -1193,9 +1196,9 @@ func (c *Config) defaultPreApplyFunc(
 			"quit",
 		)
 		if targetDirty {
-			promptText = fmt.Sprintf("%s has changed since chezmoi last wrote it", targetRelPath)
+			promptText = fmt.Sprintf("%s has changed since chezmoi last wrote it; action", targetRelPath)
 		} else {
-			promptText = fmt.Sprintf("%s already exists", targetRelPath)
+			promptText = fmt.Sprintf("%s already exists; action", targetRelPath)
 		}
 	}
 
