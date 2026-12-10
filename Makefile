@@ -121,8 +121,6 @@ capslock:
 
 .PHONY: lint
 lint: ensure-golangci-lint shellcheck
-	# FIXME re-enable when https://github.com/rhysd/actionlint/issues/711 is fixed
-	# ${GO} tool actionlint
 	${GO} tool editorconfig-checker -config=.config/editorconfig-checker.json
 	./assets/bin/golangci-lint run --config=.config/golangci.yml
 	${GO} tool lint-whitespace
@@ -201,5 +199,4 @@ update-go-tools:
 		github.com/editorconfig-checker/editorconfig-checker/v4@latest \
 		github.com/google/capslock@latest \
 		github.com/josephspurrier/goversioninfo@latest \
-		github.com/rhysd/actionlint@latest \
 		github.com/twpayne/find-typos@latest
