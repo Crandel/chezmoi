@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -29,7 +30,8 @@ import (
 
 	"github.com/Masterminds/sprig/v3"
 	"github.com/bartventer/httpcache"
-	"github.com/betterleaks/betterleaks/detect"
+	betterleaksconfig "github.com/betterleaks/betterleaks/v2/config"
+	betterleaksscan "github.com/betterleaks/betterleaks/v2/scan"
 	"github.com/coreos/go-semver/semver"
 	"github.com/dustin/go-humanize/english"
 	"github.com/go-git/go-git/v5"
@@ -267,16 +269,16 @@ type Config struct {
 	logger                      *slog.Logger
 
 	// Computed configuration.
-	commandDirAbsPath      chezmoi.AbsPath
-	homeDirAbsPath         chezmoi.AbsPath
-	encryption             chezmoi.Encryption
-	sourceDirAbsPath       chezmoi.AbsPath
-	sourceDirAbsPathErr    error
-	sourceState            *chezmoi.SourceState
-	sourceStateErr         error
-	templateData           *templateData
-	betterleaksDetector    *detect.Detector
-	betterleaksDetectorErr error
+	commandDirAbsPath     chezmoi.AbsPath
+	homeDirAbsPath        chezmoi.AbsPath
+	encryption            chezmoi.Encryption
+	sourceDirAbsPath      chezmoi.AbsPath
+	sourceDirAbsPathErr   error
+	sourceState           *chezmoi.SourceState
+	sourceStateErr        error
+	templateData          *templateData
+	betterleaksScanner    *betterleaksscan.Scanner
+	betterleaksScannerErr error
 
 	stdin             io.Reader
 	stdout            io.Writer
@@ -1605,11 +1607,11 @@ func (c *Config) findConfigTemplate() (*configTemplate, error) {
 	}
 }
 
-func (c *Config) getBetterleaksDetector() (*detect.Detector, error) {
-	if c.betterleaksDetector == nil && c.betterleaksDetectorErr == nil {
-		c.betterleaksDetector, c.betterleaksDetectorErr = detect.NewDetectorDefaultConfig()
+func (c *Config) getBetterleaksScanner() (*betterleaksscan.Scanner, error) {
+	if c.betterleaksScanner == nil && c.betterleaksScannerErr == nil {
+		c.betterleaksScanner, c.betterleaksScannerErr = c.newBetterleaksScanner()
 	}
-	return c.betterleaksDetector, c.betterleaksDetectorErr
+	return c.betterleaksScanner, c.betterleaksScannerErr
 }
 
 func (c *Config) getConfigFileAbsPath() (chezmoi.AbsPath, error) {
@@ -1713,8 +1715,15 @@ func (c *Config) getHTTPClient() (*http.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		values := url.Values{
+			"baseDir": []string{cacheBasePath.String()},
+		}
+		dsn := url.URL{
+			Scheme:   httpCacheScheme,
+			RawQuery: values.Encode(),
+		}
 		httpTransport = httpcache.NewTransport(
-			httpCacheScheme+"://"+cacheBasePath.String(),
+			dsn.String(),
 			httpcache.WithLogger(c.logger),
 			httpcache.WithUpstream(httpTransport),
 		)
@@ -1947,6 +1956,15 @@ func (c *Config) marshal(dataFormat string, data any) error {
 		return err
 	}
 	return c.writeOutput(marshaledData, 0o666)
+}
+
+// newBetterleaksScanner returns a new betterleaks scanner.
+func (c *Config) newBetterleaksScanner() (*betterleaksscan.Scanner, error) {
+	config, err := betterleaksconfig.Default()
+	if err != nil {
+		return nil, err
+	}
+	return betterleaksscan.New(config)
 }
 
 // newBuiltinDifSystem returns a new builtin diff system.
@@ -3091,7 +3109,8 @@ func (c *Config) targetRelPathsBySourcePath(sourceState *chezmoi.SourceState, ar
 	return targetRelPaths, nil
 }
 
-// targetValidArgs returns target completions for toComplete given args.
+// targetValidArgs returns target completions for toComplete given args. If
+// --source-path is set then it returns source path completions instead.
 func (c *Config) targetValidArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 	if !c.Completion.Custom {
 		return nil, cobra.ShellCompDirectiveDefault
@@ -3111,7 +3130,16 @@ func (c *Config) targetValidArgs(cmd *cobra.Command, args []string, toComplete s
 
 	var completions []string
 	if err := sourceState.ForEach(func(targetRelPath chezmoi.RelPath, sourceStateEntry chezmoi.SourceStateEntry) error {
-		completion := c.DestDirAbsPath.Join(targetRelPath).String()
+		var completion string
+		if c.sourcePath {
+			sourceRelPath := sourceStateEntry.SourceRelPath()
+			if sourceRelPath.IsEmpty() {
+				return nil
+			}
+			completion = c.SourceDirAbsPath.Join(sourceRelPath.RelPath()).String()
+		} else {
+			completion = c.DestDirAbsPath.Join(targetRelPath).String()
+		}
 		if _, ok := sourceStateEntry.(*chezmoi.SourceStateDir); ok {
 			completion += "/"
 		}
@@ -3122,6 +3150,13 @@ func (c *Config) targetValidArgs(cmd *cobra.Command, args []string, toComplete s
 	}); err != nil {
 		cobra.CompErrorln(err.Error())
 		return nil, cobra.ShellCompDirectiveError
+	}
+
+	if c.sourcePath {
+		// Multiple targets can share a source path (e.g. externals) and source
+		// paths are not necessarily in the same order as target paths.
+		slices.Sort(completions)
+		completions = slices.Compact(completions)
 	}
 
 	if !filepath.IsAbs(toComplete) {
