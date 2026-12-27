@@ -96,8 +96,8 @@ rm-dist:
 
 .PHONY: test
 test:
-	${GO} test -ldflags="-X chezmoi.io/chezmoi/internal/chezmoitest.umaskStr=0o022" ./...
-	${GO} test -ldflags="-X chezmoi.io/chezmoi/internal/chezmoitest.umaskStr=0o002" ./...
+	${GO} test -ldflags="-X chezmoi.io/chezmoi/v2/internal/chezmoitest.umaskStr=0o022" ./...
+	${GO} test -ldflags="-X chezmoi.io/chezmoi/v2/internal/chezmoitest.umaskStr=0o002" ./...
 
 .PHONY: test-docker
 test-docker:
@@ -117,12 +117,13 @@ coverage:
 
 .PHONY: capslock
 capslock:
-	${GO} tool capslock -output=package > .config/capslock-summary.json || rm -rf .config/capslock-summary.json
+	${GO} tool capslock -packages=. -output=package > .config/capslock-summary.json
 
 .PHONY: lint
 lint: ensure-golangci-lint shellcheck
+	${GO} tool actionlint
 	${GO} tool editorconfig-checker -config=.config/editorconfig-checker.json
-	./assets/bin/golangci-lint run --config=.config/golangci.yml
+	./assets/bin/golangci-lint run
 	${GO} tool lint-whitespace
 	find . -name \*.txtar | xargs ${GO} tool lint-txtar
 	${GO} tool find-typos chezmoi .
@@ -199,4 +200,5 @@ update-go-tools:
 		github.com/editorconfig-checker/editorconfig-checker/v4@latest \
 		github.com/google/capslock@latest \
 		github.com/josephspurrier/goversioninfo@latest \
+		github.com/rhysd/actionlint@latest \
 		github.com/twpayne/find-typos@latest

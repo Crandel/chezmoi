@@ -1839,7 +1839,7 @@ func (c *Config) gitAdd() (*chezmoigit.Status, error) {
 	if err := c.run(c.SourceDirAbsPath, c.Git.Command, []string{"add", "."}); err != nil {
 		return nil, err
 	}
-	output, err := c.cmdOutput(c.SourceDirAbsPath, c.Git.Command, []string{"status", "--porcelain=v2"})
+	output, err := c.cmdOutput(c.SourceDirAbsPath, c.Git.Command, []string{"status", "--porcelain=v2", "-z"})
 	if err != nil {
 		return nil, err
 	}
@@ -2491,7 +2491,7 @@ func (c *Config) persistentPreRunRootE(cmd *cobra.Command, args []string) error 
 	if c.debug {
 		handler = slog.NewTextHandler(c.stderr, nil)
 	} else {
-		handler = chezmoilog.NullHandler{}
+		handler = slog.DiscardHandler
 	}
 	c.logger = slog.New(handler)
 	slog.SetDefault(c.logger)
