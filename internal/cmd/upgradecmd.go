@@ -139,12 +139,12 @@ func (c *Config) runUpgradeCmd(cmd *cobra.Command, args []string) error {
 		}
 	case upgradeMethodUpgradePackage:
 		useSudo := false
-		if err := c.upgradeUNIXPackage(ctx, version, rr, useSudo); err != nil {
+		if err := c.upgradeUnixPackage(ctx, version, rr, useSudo); err != nil {
 			return err
 		}
 	case upgradeMethodSudoPrefix + upgradeMethodUpgradePackage:
 		useSudo := true
-		if err := c.upgradeUNIXPackage(ctx, version, rr, useSudo); err != nil {
+		if err := c.upgradeUnixPackage(ctx, version, rr, useSudo); err != nil {
 			return err
 		}
 	case upgradeMethodWinGetUpgrade:
@@ -219,11 +219,12 @@ func (c *Config) downloadURL(ctx context.Context, url string) ([]byte, error) {
 		return nil, fmt.Errorf("%s: %s", url, resp.Status)
 	}
 	data, err := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
 	if err != nil {
 		return nil, err
 	}
-	if err := resp.Body.Close(); err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	return data, nil
 }

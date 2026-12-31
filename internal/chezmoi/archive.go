@@ -8,16 +8,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"path"
 	"strings"
 	"time"
 
-	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
 	"github.com/nwaples/rardecode/v2"
 	"github.com/ulikunitz/xz"
-
-	set "chezmoi.io/chezmoi/v2/internal/chezmoiset"
 )
 
 // An ArchiveFormat is an archive format and implements the
@@ -36,7 +34,10 @@ const (
 	ArchiveFormatZip     ArchiveFormat = "zip"
 )
 
-// An WalkArchiveFunc is called once for each entry in an archive.
+// A WalkArchiveFunc is called once for each entry in an archive. If it returns
+// [fs.SkipDir] for a directory then the directory's contents are skipped. If it
+// returns [fs.SkipDir] for any other entry then only that entry is skipped. If
+// it returns [fs.SkipAll] then all remaining entries are skipped.
 type WalkArchiveFunc func(name RelPath, info fs.FileInfo, r io.Reader, linkname string) error
 
 // GuessArchiveFormat guesses the archive format from the name and data.
@@ -59,11 +60,11 @@ func GuessArchiveFormat(name string, data []byte) ArchiveFormat {
 	}
 
 	switch {
-	case len(data) >= 6 && bytes.Equal(data[:6], []byte{'R', 'a', 'r', '!', 0x1a, 0x07}):
+	case bytes.HasPrefix(data, []byte{'R', 'a', 'r', '!', 0x1a, 0x07}):
 		return ArchiveFormatRar
-	case len(data) >= 3 && bytes.Equal(data[:3], []byte{0x1f, 0x8b, 0x08}):
+	case bytes.HasPrefix(data, []byte{0x1f, 0x8b, 0x08}):
 		return ArchiveFormatTarGz
-	case len(data) >= 4 && bytes.Equal(data[:4], []byte{'P', 'K', 0x03, 0x04}):
+	case bytes.HasPrefix(data, []byte{'P', 'K', 0x03, 0x04}):
 		return ArchiveFormatZip
 	case len(data) >= xz.HeaderLen && xz.ValidHeader(data):
 		return ArchiveFormatTarXz
@@ -80,44 +81,30 @@ func GuessArchiveFormat(name string, data []byte) ArchiveFormat {
 
 // WalkArchive walks over all the entries in an archive.
 func WalkArchive(data []byte, format ArchiveFormat, f WalkArchiveFunc) error {
+	var compressionFormat CompressionFormat
 	switch format {
 	case ArchiveFormatRar:
-		return walkArchiveRar(bytes.NewReader(data), f)
+		return walkArchiveRar(data, f)
 	case ArchiveFormatZip:
 		return walkArchiveZip(bytes.NewReader(data), int64(len(data)), f)
-	}
-	// r will read bytes in tar format.
-	var r io.Reader = bytes.NewReader(data)
-	switch format {
 	case ArchiveFormatTar:
-		// Already in tar format, do nothing.
+		compressionFormat = CompressionFormatNone
 	case ArchiveFormatTarBz2:
-		// Decompress with bzip2.
-		r = bzip2.NewReader(r)
+		compressionFormat = CompressionFormatBzip2
 	case ArchiveFormatTarGz:
-		// Decompress with gzip.
-		var err error
-		r, err = gzip.NewReader(r)
-		if err != nil {
-			return err
-		}
+		compressionFormat = CompressionFormatGzip
 	case ArchiveFormatTarXz:
-		// Decompress with xz.
-		var err error
-		r, err = xz.NewReader(r)
-		if err != nil {
-			return err
-		}
+		compressionFormat = CompressionFormatXz
 	case ArchiveFormatTarZst:
-		// Decompress with zstd.
-		var err error
-		r, err = zstd.NewReader(r)
-		if err != nil {
-			return err
-		}
+		compressionFormat = CompressionFormatZstd
 	default:
 		return fmt.Errorf("%s: unknown archive format", format)
 	}
+	r, err := newDecompressReader(compressionFormat, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
 	return walkArchiveTar(r, f)
 }
 
@@ -147,53 +134,85 @@ type RARFileInfo struct {
 func (i RARFileInfo) IsDir() bool        { return i.FileHeader.IsDir }
 func (i RARFileInfo) ModTime() time.Time { return i.ModificationTime }
 func (i RARFileInfo) Mode() fs.FileMode  { return i.FileHeader.Mode() }
-func (i RARFileInfo) Name() string       { return i.FileHeader.Name }
+func (i RARFileInfo) Name() string       { return path.Base(i.FileHeader.Name) }
 func (i RARFileInfo) Size() int64        { return i.UnPackedSize }
 func (i RARFileInfo) Sys() any           { return nil }
 
 // walkArchiveRar walks over all the entries in a rar archive.
-func walkArchiveRar(r io.Reader, f WalkArchiveFunc) error {
-	rarReader, err := rardecode.NewReader(r)
-	if err != nil {
+func walkArchiveRar(data []byte, f WalkArchiveFunc) error {
+	// In rar archives, directories can occur after the entries that they
+	// contain. So that f is always called with a directory before the
+	// directory's contents, first read all directory headers.
+	dirFileInfos := make(map[RelPath]fs.FileInfo)
+	if err := forEachRarHeader(data, func(relPath RelPath, header *rardecode.FileHeader, _ io.Reader) error {
+		if header.IsDir {
+			dirFileInfos[relPath] = RARFileInfo{FileHeader: header}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 
-	// Process a single header. Remember skipped directories.
-	skippedDirs := set.Of[RelPath]()
-	processHeader := func(header *rardecode.FileHeader) error {
-		relPath, err := NewUntrustedRelPath(strings.TrimSuffix(header.Name, "/"))
-		if err != nil {
-			return err
+	// Process a single directory, which might be an implicit parent directory.
+	// Remember already-seen directories so we do not visit them twice.
+	seenDirErrors := make(map[RelPath]error)
+	processDir := func(relPath RelPath, modTime time.Time, r io.Reader) error {
+		if seenDirError, ok := seenDirErrors[relPath]; ok {
+			return seenDirError
 		}
-		if header.IsDir && skippedDirs.Contains(relPath) {
-			return fs.SkipDir
+		fileInfo, ok := dirFileInfos[relPath]
+		if !ok {
+			fileInfo = implicitTarDirHeader(relPath, modTime).FileInfo()
 		}
-		switch err := f(relPath, RARFileInfo{FileHeader: header}, rarReader, ""); {
-		case errors.Is(err, fs.SkipDir):
-			skippedDirs.Insert(relPath)
-			return fs.SkipDir
-		case err != nil:
-			return err
-		default:
-			return nil
+		err := f(relPath, fileInfo, r, "")
+		if err == nil || errors.Is(err, fs.SkipDir) {
+			seenDirErrors[relPath] = err
 		}
+		return err
 	}
 
-HEADER:
+	err := forEachRarHeader(data, func(relPath RelPath, header *rardecode.FileHeader, r io.Reader) error {
+		// Process parent directories.
+		if dir, _ := relPath.Split(); !dir.IsEmpty() {
+			dirComponents := dir.TrimTrailingSlash().SplitAll()
+			for i := range dirComponents {
+				parentDirRelPath := NewRelPathFromComponents(dirComponents[:i+1]...)
+				if err := processDir(parentDirRelPath, header.ModificationTime, r); err != nil {
+					return err
+				}
+			}
+		}
+		if header.IsDir {
+			return processDir(relPath, header.ModificationTime, r)
+		}
+		return f(relPath, RARFileInfo{FileHeader: header}, r, "")
+	})
+	if errors.Is(err, fs.SkipAll) {
+		return nil
+	}
+	return err
+}
+
+// forEachRarHeader calls f for each header in the rar archive data. If f
+// returns [fs.SkipDir] then it continues with the next header.
+func forEachRarHeader(data []byte, f func(RelPath, *rardecode.FileHeader, io.Reader) error) error {
+	rarReader, err := rardecode.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
 	for {
-		fileHeader, err := rarReader.Next()
+		header, err := rarReader.Next()
 		switch {
 		case errors.Is(err, io.EOF):
 			return nil
 		case err != nil:
 			return err
 		}
-		switch err := processHeader(fileHeader); {
-		case errors.Is(err, fs.SkipDir):
-			continue HEADER
-		case errors.Is(err, fs.SkipAll):
-			return nil
-		case err != nil:
+		relPath, err := NewUntrustedRelPath(strings.TrimSuffix(header.Name, "/"))
+		if err != nil {
+			return err
+		}
+		if err := f(relPath, header, rarReader); err != nil && !errors.Is(err, fs.SkipDir) {
 			return err
 		}
 	}
@@ -350,7 +369,7 @@ FILE:
 			switch {
 			case errors.Is(err, fs.SkipAll):
 				return err2
-			case err != nil:
+			case err != nil && !errors.Is(err, fs.SkipDir):
 				return err
 			case err2 != nil:
 				return err2
@@ -377,6 +396,8 @@ FILE:
 				return err
 			}
 			switch err := f(relPath, fileInfo, nil, string(linknameBytes)); {
+			case errors.Is(err, fs.SkipDir):
+				continue FILE
 			case errors.Is(err, fs.SkipAll):
 				return nil
 			case err != nil:

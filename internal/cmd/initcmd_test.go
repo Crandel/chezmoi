@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"errors"
 	"runtime"
 	"testing"
 
@@ -9,6 +8,7 @@ import (
 	"github.com/twpayne/go-vfs/v5"
 
 	"chezmoi.io/chezmoi/v2/internal/chezmoi"
+	"chezmoi.io/chezmoi/v2/internal/chezmoiassert"
 	"chezmoi.io/chezmoi/v2/internal/chezmoitest"
 )
 
@@ -116,14 +116,13 @@ func TestIssue2137(t *testing.T) {
 		},
 	}, func(fileSystem vfs.FS) {
 		err := newTestConfig(t, fileSystem).execute([]string{"init"})
-		_, ok := errors.AsType[*chezmoi.TooOldError](err)
-		assert.True(t, ok)
+		chezmoiassert.ErrorIsType[*chezmoi.TooOldError](t, err)
 	})
 }
 
 func TestIssue2283(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("skipping UNIX test on Windows")
+		t.Skip("skipping Unix test on Windows")
 	}
 	chezmoitest.WithTestFS(t, map[string]any{
 		"/home/user/.local/share/chezmoi": map[string]any{
